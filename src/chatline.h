@@ -6,8 +6,9 @@
 // CabbyCodes' own.
 //
 // D2RLoader puts its own notices there with a routine of D2RCore.dll's. The plugin calls that routine only where its
-// code is, byte for byte but for the addresses the linker fills in, the code this was written against (chatline.cpp);
-// with any other loader the lines are said on screen instead (toast.h), as they are when the chat does not take one.
+// code is, byte for byte but for the addresses the linker fills in, the code of a loader build it was written against
+// (chatline.cpp: 1.3.1-beta and 1.4.0-beta); with any other loader the lines are said on screen instead (toast.h), as
+// they are when the chat does not take one.
 namespace d2rcc::chatline {
 
 // The game's text colours, as the chat takes them.
