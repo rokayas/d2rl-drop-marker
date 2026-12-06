@@ -10,7 +10,9 @@ statues; and, since 1.6, any of the game's unique and set items, one by one. Whe
 - a **line in the game's chat** ("Ber Rune dropped"), and/or
 - a **pop-up on screen** for a few seconds.
 
-Each of the three is a switch. Since 1.5 a drop can also get
+Each of the three is a switch. The line and the pop-up come whether the minimap is open or closed - since 1.6.3
+also for an item a player puts down, which before was announced only once the map was opened. Since 1.5 a drop
+can also get
 
 - a **pillar of light** standing on it for as long as it lies on the ground near you, so you see it with the
   map closed and after the line has scrolled away.

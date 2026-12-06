@@ -4,12 +4,14 @@
 // other objects that open for loot, Act 3's stashes, the bookshelves and Wirt's body among them), what the game throws
 // away as it lets a room go (of what opens for loot only Barrel3 has no Restore; the levels whose record keeps no units:
 // the towns, Harem Level 1 and the null level) and the runes among the Items rows (the 33 of the rune item type).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -143,6 +145,332 @@ static void rules() {
   CHECK(!in_reach(reach, 3, 40, 120, 220) && !in_reach(reach, 0, 2, 120, 220) && !in_reach(nullptr, 0, 2, 120, 220));
   // A place's subtile from its pixels, as the marks keep them: the client's rooms are asked in subtiles.
   CHECK(mapmarks::subtile_x((120 - 220) * 16, (120 + 220) * 8) == 120 && mapmarks::subtile_y((120 - 220) * 16, (120 + 220) * 8) == 220);
+}
+
+// An item put down with the map closed (1.6.3): the once-only rule, the look at the ground near the player and what an
+// item it hands to the map comes to at the map's next draw.
+static void put_down_rules() {
+  // Once an item and once a place: the first sight says it; the same id anywhere, or another id on the spot, does not.
+  SaidOnce said;
+  const uint64_t p = place_key(4, 1000, 2000), q = place_key(4, 1032, 2000);
+  CHECK(said.first(7, p));
+  CHECK(!said.first(7, p) && !said.first(7, q));  // seen again; put down again elsewhere
+  CHECK(!said.first(8, p));                       // another id where it lay (its room let go and built again)
+  CHECK(said.first(9, place_key(5, 1000, 2000)));  // another level's same pixels are another place
+  said.clear();                                     // a game left
+  CHECK(said.first(7, p));
+  CHECK(place_key(4, 1000, 2000) != place_key(4, 1000, 2001) && place_key(-1, -5, -6) == place_key(-1, -5, -6));
+
+  // The look: only what lies in the rooms the client is told of; `came` holds what was not in reach at the last look.
+  const auto px_of = [](int32_t sx, int32_t sy) { return (sx - sy) * 16; };  // a subtile's pixels (test_maploot rules)
+  const auto py_of = [](int32_t sx, int32_t sy) { return (sx + sy) * 8; };
+  const ReachRoom rooms[] = {{4, 100, 200, 140, 240}};
+  const auto sight = [&](uint32_t id, int level, int32_t sx, int32_t sy) {
+    ItemSight s;
+    s.id = id;
+    s.bank = 3;
+    s.kind = kItemRune;
+    s.level = level;
+    s.px = px_of(sx, sy);
+    s.py = py_of(sx, sy);
+    s.cls = 640;
+    return s;
+  };
+  GroundLook look;
+  std::vector<ItemSight> now, came;
+  std::vector<uint32_t> left;
+  const ItemSight a = sight(1, 4, 110, 210), b = sight(2, 4, 150, 210), c = sight(3, 5, 110, 210);
+  ItemSight seen[] = {a, b, c};
+  look.look(seen, 3, Reach::kTold, rooms, 1, &now, &came, &left);
+  CHECK(now.size() == 1 && now[0].id == 1 && came.size() == 1 && came[0].id == 1);  // b: out of the rooms; c: another level
+  CHECK(left.empty());
+  look.look(seen, 3, Reach::kTold, rooms, 1, &now, &came, &left);
+  CHECK(now.size() == 1 && came.empty() && left.empty());  // still there: said again (SaidOnce: one line), not handed again
+  look.look(seen, 3, Reach::kNotNow, rooms, 1, &now, &came, &left);
+  CHECK(now.empty() && came.empty() && left.empty());  // the rooms not known just now: nothing, the last look stands
+  look.look(seen, 3, Reach::kTold, rooms, 1, &now, &came, &left);
+  CHECK(now.size() == 1 && came.empty() && left.empty());
+  look.look(seen + 1, 2, Reach::kTold, rooms, 1, &now, &came, &left);
+  CHECK(now.empty() && came.empty() && left.size() == 1 && left[0] == 1);  // gone where the client looks: picked up
+  look.look(seen, 3, Reach::kTold, rooms, 1, &now, &came, &left);
+  CHECK(now.size() == 1 && came.size() == 1 && came[0].id == 1 && left.empty());  // back: handed to the map again
+  // The character walked on: the room it lay in is no longer told of - not gone, only out of sight.
+  const ReachRoom further[] = {{4, 300, 200, 340, 240}};
+  look.look(seen + 1, 2, Reach::kTold, further, 1, &now, &came, &left);
+  CHECK(now.empty() && came.empty() && left.empty());
+  look.look(seen, 3, Reach::kNotKept, rooms, 0, &now, &came, &left);
+  CHECK(now.size() == 3 && came.size() == 3 && left.empty());  // no near rooms kept: every item the client has on the ground
+  look.look(seen + 2, 1, Reach::kNotKept, rooms, 0, &now, &came, &left);
+  CHECK(now.size() == 1 && came.empty() && left.empty());  // ... and none is taken for gone there
+  look.reset();
+  look.look(seen, 3, Reach::kTold, rooms, 1, &now, &came, &left);
+  CHECK(came.size() == 1 && came[0].id == 1 && left.empty());
+  look.look(nullptr, 0, Reach::kTold, rooms, 1, &now, &came, &left);
+  CHECK(now.empty() && came.empty() && left.size() == 1);
+  // Many at once, in any order: each one handed once, each one gone once.
+  std::vector<ItemSight> many;
+  for (uint32_t id = 900; id > 800; --id) many.push_back(sight(id, 4, 100 + static_cast<int32_t>(id % 40), 205));
+  look.look(many.data(), many.size(), Reach::kTold, rooms, 1, &now, &came, &left);
+  CHECK(now.size() == 100 && came.size() == 100 && left.empty());
+  look.look(many.data() + 50, 50, Reach::kTold, rooms, 1, &now, &came, &left);
+  CHECK(now.size() == 50 && came.empty() && left.size() == 50);
+  CHECK(std::find(left.begin(), left.end(), 900u) != left.end() && std::find(left.begin(), left.end(), 850u) == left.end());
+
+  // A mark made from what the look handed over is one the marks' own look shows in the same pass: never one it would
+  // take away (carried) or hide (gone from a room the client is told of).
+  for (const Sight s : {Sight::kOnGround, Sight::kHeld, Sight::kMissing, Sight::kOutOfReach}) {
+    uint64_t since = 0;
+    CHECK(mark_from_sight(s) == (client_fate(s, 5000, &since, kGoneAfterMs) == Fate::kShown));
+  }
+  CHECK(mark_from_sight(Sight::kOnGround) && mark_from_sight(Sight::kOutOfReach) && !mark_from_sight(Sight::kHeld) &&
+        !mark_from_sight(Sight::kMissing));
+}
+
+// The plugin's three ways a drop is said and the map's marks, as maploot.cpp puts them together over the rules above
+// (without the game): the server's read after the drop core's drop (only where the server is), the look at the ground
+// near the player (map or no map), and the automap's pass while the map is drawn; the look's hand-over noted at the map's
+// next draw, and the marks' own look (client_fate) after it.
+struct Model {
+  struct Item {
+    ItemSight s;
+    bool on_ground = true;
+    bool held = false;  // the character carries it (else, off the ground: gone from the client)
+  };
+  bool server = true;    // a game of one or the host's PC; false: a player who joined someone else's game
+  bool tracked = true;   // what the menu tracks (say_item asks first; one not tracked is not taken as said)
+  ReachRoom rooms[1] = {{4, 100, 200, 140, 240}};  // the rooms the client is told of
+  std::map<uint32_t, Item> client;                 // the client's items
+  SaidOnce said;
+  std::vector<std::string> lines;  // each line said, with the way it came
+  GroundLook look;
+  std::map<uint32_t, ItemSight> handed;  // waiting for the map's next draw
+  std::map<uint32_t, ItemSight> marks;   // on the map
+  int marks_from_handed = 0, taken_in_same_pass = 0;
+
+  static ItemSight at(uint32_t id, int level, int32_t sx, int32_t sy) {
+    ItemSight s;
+    s.id = id;
+    s.bank = 3;
+    s.kind = kItemRune;
+    s.level = level;
+    s.px = (sx - sy) * 16;
+    s.py = (sx + sy) * 8;
+    s.cls = 640;
+    return s;
+  }
+  bool reached(const ItemSight& s) const {
+    return in_reach(rooms, 1, s.level, mapmarks::subtile_x(s.px, s.py), mapmarks::subtile_y(s.px, s.py));
+  }
+  void say(const ItemSight& s, const char* from) {
+    if (!tracked) return;
+    if (said.first(s.id, place_key(s.level, s.px, s.py))) lines.push_back(from);
+  }
+  Sight sight_of(uint32_t id, const ItemSight& where) const {
+    const auto it = client.find(id);
+    if (it != client.end() && (it->second.on_ground || it->second.held))
+      return it->second.on_ground ? Sight::kOnGround : Sight::kHeld;
+    return reached(where) ? Sight::kMissing : Sight::kOutOfReach;
+  }
+  // The drop core dropped something: where the server is, its read of the area says what lies there.
+  void drop_core() {
+    if (!server) return;
+    for (const auto& [id, i] : client)
+      if (i.on_ground) say(i.s, "read from the server's rooms");
+  }
+  // The look, five times a second on the UI thread.
+  void look_pass() {
+    std::vector<ItemSight> found, now, came;
+    std::vector<uint32_t> left;
+    for (const auto& [id, i] : client)
+      if (i.on_ground) found.push_back(i.s);
+    look.look(found.data(), found.size(), Reach::kTold, rooms, 1, &now, &came, &left);
+    for (const ItemSight& s : now) say(s, "seen by the client's look near you");
+    for (const uint32_t id : left) handed.erase(id);
+    for (const ItemSight& s : came) handed[s.id] = s;
+  }
+  // One draw of the map: the automap's pass over what lies in reach, then at the local player's call the hand-over
+  // (note_sighted) and the marks' own look (ask_client).
+  void map_draw() {
+    for (const auto& [id, i] : client)
+      if (i.on_ground && reached(i.s)) {
+        marks[id] = i.s;
+        say(i.s, "seen by the client");
+      }
+    std::vector<uint32_t> made;
+    for (const auto& [id, s] : handed) {
+      const Sight now = sight_of(id, s);
+      if (!mark_from_sight(now)) continue;
+      marks[id] = now == Sight::kOnGround ? client[id].s : s;
+      made.push_back(id);
+      ++marks_from_handed;
+    }
+    handed.clear();
+    for (auto it = marks.begin(); it != marks.end();) {
+      uint64_t since = 0;
+      const Fate f = client_fate(sight_of(it->first, it->second), 5000, &since, kGoneAfterMs);
+      for (const uint32_t id : made) taken_in_same_pass += id == it->first && f != Fate::kShown ? 1 : 0;
+      it = f == Fate::kGone ? marks.erase(it) : std::next(it);
+    }
+  }
+};
+
+static void put_down_paths() {
+  // The case reported (1.6.2): the minimap closed, a tracked rune put down by the player - no drop core, so no server
+  // read. The look says it, once, and hands it to the map.
+  {
+    Model m;
+    m.client[7] = {Model::at(7, 4, 110, 210)};
+    m.look_pass();
+    CHECK(m.lines.size() == 1 && m.lines[0] == "seen by the client's look near you");
+    for (int i = 0; i < 25; ++i) m.look_pass();  // five seconds of looks
+    CHECK(m.lines.size() == 1 && m.handed.size() == 1);
+    // The map opened afterwards: its icon is there, and nothing more is said.
+    m.map_draw();
+    CHECK(m.lines.size() == 1 && m.marks.count(7) == 1);
+    m.map_draw();
+    CHECK(m.lines.size() == 1 && m.marks.count(7) == 1 && m.taken_in_same_pass == 0);
+    // Picked up: off the ground, its mark goes; put down again elsewhere (the same id): handed to the map again, the
+    // icon back where it lies now, and still one line.
+    m.client[7].on_ground = false;
+    m.client[7].held = true;
+    m.look_pass();
+    m.map_draw();
+    CHECK(m.marks.empty() && m.lines.size() == 1);
+    m.client[7] = {Model::at(7, 4, 120, 230)};
+    m.look_pass();
+    CHECK(m.lines.size() == 1 && m.handed.size() == 1);
+    m.map_draw();
+    CHECK(m.lines.size() == 1 && m.marks.count(7) == 1 && m.marks[7].px == Model::at(7, 4, 120, 230).px);
+    // ... and the same with the map closed all along: put down, picked up, put down - one line in the game.
+    m.client[7].on_ground = false;
+    m.client[7].held = true;
+    m.look_pass();
+    m.client[7] = {Model::at(7, 4, 112, 212)};
+    m.look_pass();
+    CHECK(m.lines.size() == 1);
+    // A game left and another joined: said afresh there.
+    m.said.clear();
+    m.look.reset();
+    m.client.clear();
+    m.handed.clear();
+    m.marks.clear();
+    m.client[7] = {Model::at(7, 4, 110, 210)};
+    m.look_pass();
+    CHECK(m.lines.size() == 2);
+  }
+  // The same in town (the Rogue Encampment, a level that keeps no object): nothing in the look asks the level's kind.
+  {
+    Model m;
+    m.rooms[0].level = 1;
+    m.client[40] = {Model::at(40, 1, 110, 210)};
+    m.look_pass();
+    m.map_draw();
+    CHECK(m.lines.size() == 1 && m.marks.count(40) == 1);
+  }
+  // A monster's drop where the server is: the server's read says it at once; the look and the map after it say nothing.
+  {
+    Model m;
+    m.client[11] = {Model::at(11, 4, 110, 210)};
+    m.drop_core();
+    m.look_pass();
+    m.map_draw();
+    CHECK(m.lines.size() == 1 && m.lines[0] == "read from the server's rooms" && m.marks.count(11) == 1);
+  }
+  // A player who joined someone else's game (no server on the PC: no read after any drop): what lies near is said by the
+  // look all the same - a rune another player put down beside you, or a monster's drop - once, map open or not.
+  {
+    Model m;
+    m.server = false;
+    m.client[21] = {Model::at(21, 4, 110, 210)};
+    m.drop_core();
+    CHECK(m.lines.empty());
+    m.look_pass();
+    CHECK(m.lines.size() == 1 && m.lines[0] == "seen by the client's look near you");
+    m.map_draw();
+    m.look_pass();
+    CHECK(m.lines.size() == 1 && m.marks.count(21) == 1);
+    // The other player picks it up again (the client no longer has it, where the character stands): its mark is hidden
+    // at once (and goes after the wait, client_fate); then drops it again elsewhere - handed to the map, no second line.
+    m.client.erase(21);
+    m.look_pass();
+    m.map_draw();
+    CHECK(m.lines.size() == 1 && m.handed.empty());
+    m.client[21] = {Model::at(21, 4, 130, 220)};
+    m.look_pass();
+    CHECK(m.lines.size() == 1 && m.handed.count(21) == 1);
+    m.map_draw();
+    CHECK(m.lines.size() == 1 && m.marks.count(21) == 1 && m.marks[21].px == Model::at(21, 4, 130, 220).px);
+  }
+  // Handed to the map, then picked up before the map is opened: no mark (the marks' own look would take it at once).
+  {
+    Model m;
+    m.client[30] = {Model::at(30, 4, 110, 210)};
+    m.look_pass();
+    m.client[30].on_ground = false;
+    m.client[30].held = true;
+    m.map_draw();
+    CHECK(m.marks.empty() && m.marks_from_handed == 0 && m.taken_in_same_pass == 0 && m.lines.size() == 1);
+  }
+  // ... or another player took it while the character stood by (gone from a room the client is told of): no mark.
+  {
+    Model m;
+    m.client[31] = {Model::at(31, 4, 110, 210)};
+    m.look_pass();
+    m.client.erase(31);
+    m.map_draw();
+    CHECK(m.marks.empty() && m.marks_from_handed == 0 && m.taken_in_same_pass == 0);
+  }
+  // Put down, and the character walked away before opening the map (the client no longer has that room): the icon is
+  // where it was seen - an item that lies where the client does not look, which is what a mark is for.
+  {
+    Model m;
+    m.client[32] = {Model::at(32, 4, 110, 210)};
+    m.look_pass();
+    m.client.erase(32);
+    m.rooms[0] = ReachRoom{4, 300, 200, 340, 240};
+    m.map_draw();
+    CHECK(m.marks.count(32) == 1 && m.marks_from_handed == 1 && m.taken_in_same_pass == 0 && m.lines.size() == 1);
+  }
+  // ... but taken while the character stood by, and the map opened only after walking on: the look saw it go where the
+  // client looks, so nothing waits for the map (no icon left standing for an item that is gone).
+  {
+    Model m;
+    m.client[33] = {Model::at(33, 4, 110, 210)};
+    m.look_pass();
+    m.client.erase(33);  // another player picked it up
+    m.look_pass();
+    CHECK(m.handed.empty());
+    m.rooms[0] = ReachRoom{4, 300, 200, 340, 240};
+    m.look_pass();
+    m.map_draw();
+    CHECK(m.marks.empty() && m.marks_from_handed == 0 && m.lines.size() == 1);
+  }
+  // ... or picked up by the character, carried off and used up (cubed: the client has the unit no more), map opened
+  // far away: no icon either.
+  {
+    Model m;
+    m.client[34] = {Model::at(34, 4, 110, 210)};
+    m.look_pass();
+    m.client[34].on_ground = false;
+    m.client[34].held = true;
+    m.look_pass();
+    m.rooms[0] = ReachRoom{4, 300, 200, 340, 240};
+    m.client.erase(34);
+    m.look_pass();
+    m.map_draw();
+    CHECK(m.marks.empty() && m.marks_from_handed == 0 && m.lines.size() == 1);
+  }
+  // What is not tracked is never said, and not taken as said: tracked later while it lies there, it is said then.
+  {
+    Model m;
+    m.tracked = false;
+    m.client[50] = {Model::at(50, 4, 110, 210)};
+    m.look_pass();
+    CHECK(m.lines.empty());
+    m.tracked = true;
+    m.look_pass();
+    CHECK(m.lines.size() == 1);
+  }
 }
 
 // Where the automap's list draw puts a cell, and its marker draw a cross.
@@ -366,6 +694,8 @@ static void tables(const std::string& excel) {
 
 int main() {
   rules();
+  put_down_rules();
+  put_down_paths();
   places();
   icons();
   if (const char* excel = std::getenv("D2RCC_EXCEL")) tables(excel);

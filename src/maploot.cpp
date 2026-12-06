@@ -138,12 +138,25 @@ int g_icon_tries = 0;
 DWORD g_ui_thread = 0;
 volatile LONG g_release = 0, g_release_logged = 0;
 
-// A local addition: the runes whose drop was said in this game, by place_key and by unit id. Any thread, under
-// g_said_lock: the server's read of the ground says a rune (the game's thread), and so does the client's sight of one
-// (the automap's draw thread), whichever comes first.
+// A local addition: the runes whose drop was said in this game, by place_key and by unit id (maploot.h SaidOnce). Any
+// thread, under g_said_lock: the server's read of the ground says a rune (the game's thread), and so does the client's
+// sight of one - the automap's pass (the automap's draw thread) and the look at the ground near the player (the UI
+// thread) - whichever comes first.
 SRWLOCK g_said_lock = SRWLOCK_INIT;
-std::unordered_set<uint64_t> g_said;
-std::unordered_set<uint32_t> g_said_ids;
+SaidOnce g_said;
+
+// The look at the client's items on the ground near the player (maploot.h GroundLook, 1.6.3): the UI thread's, five times
+// a second. What came onto the ground waits for the automap's next draw in g_sighted (under g_cs, by id). g_game_no counts
+// the games left (first of all as one is left; the hand-over asks it again under g_cs): nothing a look found in a game
+// left is said or handed on after.
+constexpr uint64_t kLookMs = 200;
+constexpr size_t kMaxLookUnits = 8192;  // the client's items looked through (what the players carry is among them)
+const char* const kLookFrom = "seen by the client's look near you";
+GroundLook g_look;                       // the UI thread only, as are the two below
+Unit* g_look_units[kMaxLookUnits];
+uint64_t g_looked_at = 0;
+volatile LONG g_look_reset = 0, g_game_no = 0, g_sighted_full_warned = 0;
+std::unordered_map<uint32_t, ItemSight> g_sighted;  // under g_cs
 
 // The automap's draw thread only.
 std::unordered_map<uint64_t, ChestMark> g_chests;  // by place_key
@@ -180,13 +193,6 @@ bool fleeting(const Tables* t, uint32_t cls, int level) {
   const bool restores = cls >= static_cast<uint32_t>(t->objects) || t->restores[cls] != 0;
   const bool keeps = level < 0 || level >= t->levels || t->keeps_units[level] != 0;
   return !kept_when_let_go(restores, keeps);
-}
-
-// A chest's place as a key: its level and its pixels (24 bits each, ample for any level's pixels).
-uint64_t place_key(int level, int32_t px, int32_t py) {
-  return (static_cast<uint64_t>(static_cast<uint16_t>(level)) << 48) |
-         (static_cast<uint64_t>(static_cast<uint32_t>(px) & 0xFFFFFFu) << 24) |
-         (static_cast<uint64_t>(static_cast<uint32_t>(py) & 0xFFFFFFu));
 }
 
 // What a server object is to the picker: its class, made a super chest by its sparkle byte while that is trusted.
@@ -493,9 +499,10 @@ bool note_chest(const ChestMark& m) {
 
 // A local addition: a rune noted for the first time in a game is said (chatline.h: a line in the game's chat, or on
 // screen), once an item and once a place - the server makes an item again with another id when its room was let go and
-// built again, and that is the same rune lying where it was. Any thread: the server's read of the ground says it as
-// the rune drops, whether the automap is drawn or not; the client's sight says one the server's read did not bring (a
-// rune the player put down).
+// built again, and that is the same rune lying where it was (maploot.h SaidOnce). Any thread: the server's read of the
+// ground says it as the rune drops, whether the automap is drawn or not; the client's sight says one the server's read
+// did not bring (a rune the player put down, any rune where no server is) - the look at the ground near the player
+// whether the automap is drawn or not, and the automap's pass while it is.
 // (`kind`: a rune, said in the game's orange, or one of track.h's other rare drops, said in its gold. One the user does
 // not track is not said, and not taken as said: tracked later while it still lies there, it is said then.)
 void say_item(uint32_t id, uint8_t bank, int level, int32_t px, int32_t py, uint32_t cls, uint8_t kind,
@@ -503,10 +510,9 @@ void say_item(uint32_t id, uint8_t bank, int level, int32_t px, int32_t py, uint
   const Tables* t = tables_of(bank);
   if (!tracked(t, kind, cls, file_index)) return;
   AcquireSRWLockExclusive(&g_said_lock);
-  const bool new_id = g_said_ids.insert(id).second;
-  const bool new_place = g_said.insert(place_key(level, px, py)).second;
+  const bool first = g_said.first(id, place_key(level, px, py));
   ReleaseSRWLockExclusive(&g_said_lock);
-  if (!new_id || !new_place) return;
+  if (!first) return;
   const char* name = t && cls < t->items && t->rune_name_at[cls] ? t->rune_names[t->rune_name_at[cls] - 1] : "";
   // A unique or set item is said by its own name, in the colour the game writes such an item's name in.
   named::Kind of = named::kUnique;
@@ -595,12 +601,18 @@ void note_item(uint32_t id, const ItemMark& m, const char* from, bool by_client)
   }
 }
 
+void note_sighted(const std::vector<ItemSight>& sighted);
+
 void take_pending() {
   std::vector<Pending> all;
   std::vector<uint32_t> picked;
+  std::vector<ItemSight> sighted;
   EnterCriticalSection(&g_cs);
   all.swap(g_pending);
   picked.swap(g_picked);
+  sighted.reserve(g_sighted.size());
+  for (const auto& [id, s] : g_sighted) sighted.push_back(s);
+  g_sighted.clear();
   InterlockedExchange(&g_pending_waiting, 0);
   LeaveCriticalSection(&g_cs);
   const uint64_t picked_at = GetTickCount64();
@@ -620,6 +632,9 @@ void take_pending() {
                   ? g_items.erase(other)
                   : std::next(other);
   }
+  // What the look near the player found come onto the ground (maploot.h GroundLook): after the pick-ups (a sight of an
+  // item just picked up makes no mark: kPickedQuietMs), before the server's reads (a read has the last word on its rooms).
+  if (!sighted.empty()) note_sighted(sighted);
   for (const Pending& p : all) {
     const Tables* t = tables_of(p.bank);
     if (!t) continue;
@@ -734,23 +749,30 @@ void seen(Unit* u, uint32_t type) {
   note_item(id, m, "seen by the client", true);
 }
 
+// The rooms the client is told of, in subtiles (`reach`, kMaxReach of them at the most; how many: *rooms); taken as told
+// only when the local player stands in one of them. The client's thread: the automap's draw, the UI callback.
+bool client_reach(ReachRoom* reach, size_t* rooms) {
+  game::NearRoom near_rooms[kMaxReach];
+  const size_t n = game::client_near_rooms(near_rooms, kMaxReach);
+  for (size_t i = 0; i < n; ++i)
+    reach[i] = ReachRoom{near_rooms[i].level, near_rooms[i].x * 5, near_rooms[i].y * 5,
+                         (near_rooms[i].x + near_rooms[i].w) * 5, (near_rooms[i].y + near_rooms[i].h) * 5};
+  *rooms = n;
+  Unit* me = n ? game::local_client_player() : nullptr;
+  int32_t mx = 0, my = 0;
+  return me && game::unit_pixels(me, &mx, &my) &&
+         in_reach(reach, n, game::unit_level_id(me), mapmarks::subtile_x(mx, my), mapmarks::subtile_y(mx, my));
+}
+
 // The client's own word on every mark (maploot.h client_fate), a few times a second: the marks whose item it no longer
 // has on the ground go - at once when the local player carries the item, after a wait when the item is missing from a
 // room whose units the client is told of. This is what takes a mark away where no server is (a joined TCP/IP game).
 void ask_client(uint64_t now) {
   if (g_items.empty() || now - g_asked_at < kAskMs) return;
   g_asked_at = now;
-  // The rooms the client is told of, in subtiles; taken as told only when the local player stands in one of them.
   ReachRoom reach[kMaxReach];
-  game::NearRoom near_rooms[kMaxReach];
-  const size_t rooms = game::client_near_rooms(near_rooms, kMaxReach);
-  for (size_t i = 0; i < rooms; ++i)
-    reach[i] = ReachRoom{near_rooms[i].level, near_rooms[i].x * 5, near_rooms[i].y * 5,
-                         (near_rooms[i].x + near_rooms[i].w) * 5, (near_rooms[i].y + near_rooms[i].h) * 5};
-  Unit* me = rooms ? game::local_client_player() : nullptr;
-  int32_t mx = 0, my = 0;
-  const bool told = me && game::unit_pixels(me, &mx, &my) &&
-                    in_reach(reach, rooms, game::unit_level_id(me), mapmarks::subtile_x(mx, my), mapmarks::subtile_y(mx, my));
+  size_t rooms = 0;
+  const bool told = client_reach(reach, &rooms);
   if (told != g_reach_told && log_first(&g_reach_logged, kLogFirst))
     logf("items: the rooms this PC is told the items of are %s (%zu rooms read)",
          told ? "known: the character's room and the rooms next to it" : "not known just now - no icon goes as missing",
@@ -779,6 +801,111 @@ void ask_client(uint64_t now) {
            sight == Sight::kHeld ? "the character carries it" : "it is gone from a room this PC is told the items of");
     it = g_items.erase(it);
   }
+}
+
+// The automap's draw thread (take_pending): the items the look near the player found come onto the ground since the
+// map's last draw, noted for the map as the client says of them now (maploot.h mark_from_sight): one it still has on the
+// ground as the automap's pass would note it; one it carries now, none; one it no longer has, none where it lay in a
+// room the client is told of (gone), and where it was seen when it lay elsewhere (where the client does not look now).
+void note_sighted(const std::vector<ItemSight>& sighted) {
+  ReachRoom reach[kMaxReach];
+  size_t rooms = 0;
+  bool told = false, asked = false;
+  for (const ItemSight& s : sighted) {
+    if (s.kind == kItemNone || !item_on(static_cast<ItemKind>(s.kind)) || !tables_of(s.bank)) continue;
+    Sight sight = Sight::kOutOfReach;
+    Unit* u = game::client_unit(s.id, game::kItem);
+    if (u) {
+      sight = on_ground(game::unit_mode(u)) ? Sight::kOnGround : Sight::kHeld;
+    } else {
+      if (!asked) {
+        told = client_reach(reach, &rooms);
+        asked = true;
+      }
+      if (told && in_reach(reach, rooms, s.level, mapmarks::subtile_x(s.px, s.py), mapmarks::subtile_y(s.px, s.py)))
+        sight = Sight::kMissing;
+    }
+    if (!mark_from_sight(sight)) continue;
+    if (u) {
+      seen(u, game::kItem);
+      continue;
+    }
+    ItemMark m;
+    m.bank = s.bank;
+    m.kind = s.kind;
+    m.level = s.level;
+    m.px = s.px;
+    m.py = s.py;
+    m.cls = s.cls;
+    m.named = s.named;
+    note_item(s.id, m, kLookFrom, true);
+  }
+}
+
+// The UI thread, five times a second (maploot.h GroundLook): the client's items on the ground that a switch shows, in the
+// rooms the client is told of, map or no map. Each is handed on to be said (once: SaidOnce), and one that came there since
+// the last look is handed to the map for its next draw (taken back if it is gone again before, where the client is told
+// of the room it lay in). Read as the automap's pass reads an item (seen).
+void look_at_ground(uint64_t now) {
+  if (now - g_looked_at < kLookMs) return;
+  g_looked_at = now;
+  if (g_look_reset && InterlockedExchange(&g_look_reset, 0)) g_look.reset();
+  if (!g_items_ok || !g_cs_ready || !any_items() || game::current_level() <= 0 || !game::has_client_units()) {
+    g_look.reset();  // switched on again, what lies near is handed to the map afresh
+    return;
+  }
+  const LONG game_no = g_game_no;
+  ReachRoom reach[kMaxReach];
+  size_t rooms = 0;
+  const Reach how = !game::has_near_rooms() ? Reach::kNotKept : client_reach(reach, &rooms) ? Reach::kTold : Reach::kNotNow;
+  if (how == Reach::kNotNow) return;
+  std::vector<ItemSight> found;
+  const size_t n = game::client_units(game::kItem, g_look_units, kMaxLookUnits);
+  for (size_t i = 0; i < n; ++i) {
+    Unit* u = g_look_units[i];
+    if (!on_ground(game::unit_mode(u))) continue;
+    const uint8_t bank = game::unit_table_bank(u);
+    const Tables* t = tables_of(bank);
+    if (!t) continue;
+    ItemSight s;
+    s.cls = game::unit_class(u);
+    const ItemKind k = kind_of_item(t, s.cls, game::item_quality(u));
+    if (k == kItemNone || !item_on(k)) continue;
+    s.id = game::unit_id(u);
+    s.bank = bank;
+    s.kind = k;
+    if (k == kItemUnique || k == kItemSet) s.named = game::item_file_index(u);
+    s.level = game::unit_level_id(u);
+    if (s.level <= 0 || !game::unit_pixels(u, &s.px, &s.py)) continue;
+    found.push_back(s);
+  }
+  std::vector<ItemSight> in_reach_now, came;
+  std::vector<uint32_t> left;
+  g_look.look(found.data(), found.size(), how, reach, rooms, &in_reach_now, &came, &left);
+  for (const ItemSight& s : in_reach_now) {
+    if (g_game_no != game_no) return;  // the game was left meanwhile
+    say_item(s.id, s.bank, s.level, s.px, s.py, s.cls, s.kind, s.named, kLookFrom);
+  }
+  if (came.empty() && left.empty()) return;
+  bool full = false;
+  EnterCriticalSection(&g_cs);
+  if (g_game_no == game_no) {
+    // Gone from where it lay while the client is told of that room: no mark waits for it (a mark made already goes by
+    // the marks' own rules, as before).
+    for (const uint32_t id : left) g_sighted.erase(id);
+    for (const ItemSight& s : came) {
+      if (g_sighted.size() >= kMaxItemMarks && !g_sighted.count(s.id)) {
+        full = true;
+        continue;
+      }
+      g_sighted[s.id] = s;
+    }
+    if (!came.empty()) InterlockedExchange(&g_pending_waiting, 1);
+  }
+  LeaveCriticalSection(&g_cs);
+  if (full && log_once(&g_sighted_full_warned, LogLevel::kWarning))
+    log_warn("items: %zu items seen on the ground near you wait for the map to be drawn - no more are kept till it is",
+             kMaxItemMarks);
 }
 
 // The level's automap layer, from the level's record: asked once a level a draw at the most.
@@ -966,6 +1093,15 @@ void bind(bool ui_thread) {
                                   "it (the rooms the automap's pass walks)"
                                 : "one the character carries only - a room's near rooms are not kept where expected, "
                                   "so an item another player picks up is not told from one out of sight");
+  // 1.6.3: the look at the ground near the player (look_at_ground).
+  if (!why && !game::has_client_units())
+    log_warn("map: an item put down is noticed only while the map is drawn - the game's list of items not found");
+  else if (!why)
+    logf("map: an item put down is noticed with the map closed too: the client's items on the ground %s are looked at 5 "
+         "times a second - a tracked one is said as the settings say (once a game), and its icon is on the map when it "
+         "is opened",
+         game::has_near_rooms() ? "in the character's room and the rooms next to it"
+                                : "(every one it has: a room's near rooms are not kept where expected)");
 }
 
 bool chests_ready() { return g_chests_ok != 0; }
@@ -1141,6 +1277,7 @@ bool take_opened() { return g_opened && InterlockedExchange(&g_opened, 0); }
 void on_ui(uint64_t now) {
   if (!g_ui_thread) g_ui_thread = GetCurrentThreadId();
   if (g_release && InterlockedExchange(&g_release, 0)) release_icons();
+  look_at_ground(now);  // the items on the ground near the player, map or no map (1.6.3)
   // Only in a game (an area entered), so that nothing is held at the menus, where the game shuts down. Wanted by an item
   // switch, or by the enemies on the map (their red dots).
   const bool items = g_items_ok && any_items();
@@ -1198,11 +1335,12 @@ void unit_drawn(Unit* unit, const void* view) {
 void game_left() {
   chatline::clear();
   toast::clear();
+  InterlockedIncrement(&g_game_no);  // what the look near the player finds in the game left is neither said nor handed on
   AcquireSRWLockExclusive(&g_said_lock);  // the next game's runes are said afresh
   g_said.clear();
-  g_said_ids.clear();
   ReleaseSRWLockExclusive(&g_said_lock);
   InterlockedExchange(&g_reset, 1);
+  InterlockedExchange(&g_look_reset, 1);
   InterlockedExchange(&g_dropped, 1);
   InterlockedExchange(&g_opened, 0);
   if (g_ui_thread && GetCurrentThreadId() == g_ui_thread) release_icons();
@@ -1211,6 +1349,7 @@ void game_left() {
     EnterCriticalSection(&g_cs);
     g_pending.clear();
     g_picked.clear();
+    g_sighted.clear();
     InterlockedExchange(&g_pending_waiting, 0);
     LeaveCriticalSection(&g_cs);
   }
