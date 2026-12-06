@@ -2,10 +2,12 @@
 
 #include <D2RLPlugin/api.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <unordered_set>
 #include <vector>
 
 #include "mapmarks.h"
@@ -227,6 +229,105 @@ constexpr bool in_reach(const ReachRoom* rooms, size_t count, int level, int32_t
 // after it, the client's sight of that item makes no mark again.
 constexpr uint64_t kPickedQuietMs = 3000;
 
+// A place as a key: its level and its pixels (24 bits each, ample for any level's pixels). A chest's mark is kept by it,
+// and a drop is said once a place (SaidOnce).
+constexpr uint64_t place_key(int level, int32_t px, int32_t py) {
+  return (static_cast<uint64_t>(static_cast<uint16_t>(level)) << 48) |
+         (static_cast<uint64_t>(static_cast<uint32_t>(px) & 0xFFFFFFu) << 24) |
+         (static_cast<uint64_t>(static_cast<uint32_t>(py) & 0xFFFFFFu));
+}
+
+// The drop message's once-only rule (a local addition; say_item keeps it under its lock): a tracked item is said the first
+// time it is handed on, once an item and once a place - the server makes an item again with another id when its room was
+// let go and built again, and that is the same item lying where it was. Whichever way it comes first says it (the server's
+// read after a drop, the automap's pass, the look at the ground near the player); every later sight says nothing: the
+// map opened afterwards, the same item put down again (its id), another id on the spot. Cleared as a game is left.
+class SaidOnce {
+ public:
+  bool first(uint32_t id, uint64_t place) {
+    const bool new_id = ids_.insert(id).second;
+    const bool new_place = places_.insert(place).second;
+    return new_id && new_place;
+  }
+  void clear() {
+    ids_.clear();
+    places_.clear();
+  }
+
+ private:
+  std::unordered_set<uint32_t> ids_;
+  std::unordered_set<uint64_t> places_;
+};
+
+// An item put down with the map closed (1.6.3, a local addition). What the automap's pass hands over is seen only while
+// the map is drawn, and a player's item put down goes through no drop core (the server's read waits for the next drop or
+// area). So the client's own items on the ground are looked at a few times a second besides, map or no map, on the UI
+// thread - the client's, where its units change - and so for a player who joined someone else's game too (no server
+// there): each one a switch shows, in the rooms the client is told of (the automap's pass walks the same rooms), is handed
+// on to be said (SaidOnce says it once), and one that came there since the last look is handed to the map, noted at its
+// next draw; one that is gone again from where it lay, while the client is still told of that room (picked up), is taken
+// back from the map's hand-over before that draw.
+enum class Reach : uint8_t {
+  kTold,     // the rooms the client is told of are known: only an item in one of them is taken
+  kNotNow,   // ... not just now (no room yet, an area being changed): nothing is looked at, the last look stands
+  kNotKept,  // the game's near rooms are not kept where expected at all: every item the client has on the ground
+};
+// One of the client's items on the ground, as the look reads it.
+struct ItemSight {
+  uint32_t id = 0;
+  uint8_t bank = 0;
+  uint8_t kind = kItemNone;
+  int level = -1;
+  int32_t px = 0, py = 0;
+  uint32_t cls = UINT32_MAX;
+  int32_t named = -1;
+};
+// The look's memory between looks (the UI thread's): what it found in reach the last time.
+class GroundLook {
+ public:
+  // `seen`: the client's items on the ground that a switch shows. Those in reach go to `in_reach_now`; of them, those
+  // that were not in reach at the last look go to `came` too. `left`: those in reach at the last look that are no longer
+  // on the ground where they lay, in a room the client is still told of (picked up, or gone) - not one the character has
+  // walked away from, which lies where the client does not look. (kNotKept: no room is known to be told of, so none.)
+  void look(const ItemSight* seen, size_t count, Reach reach, const ReachRoom* rooms, size_t room_count,
+            std::vector<ItemSight>* in_reach_now, std::vector<ItemSight>* came, std::vector<uint32_t>* left) {
+    in_reach_now->clear();
+    came->clear();
+    left->clear();
+    if (reach == Reach::kNotNow) return;
+    std::vector<ItemSight> now;
+    for (size_t i = 0; i < count; ++i) {
+      const ItemSight& s = seen[i];
+      if (reach == Reach::kTold && !reached(s, rooms, room_count)) continue;
+      in_reach_now->push_back(s);
+      now.push_back(s);
+      if (!has(last_, s.id)) came->push_back(s);
+    }
+    std::sort(now.begin(), now.end(), [](const ItemSight& a, const ItemSight& b) { return a.id < b.id; });
+    if (reach == Reach::kTold)
+      for (const ItemSight& was : last_)
+        if (!has(now, was.id) && reached(was, rooms, room_count)) left->push_back(was.id);
+    last_.swap(now);
+  }
+  void reset() { last_.clear(); }
+
+ private:
+  static bool reached(const ItemSight& s, const ReachRoom* rooms, size_t room_count) {
+    return in_reach(rooms, room_count, s.level, mapmarks::subtile_x(s.px, s.py), mapmarks::subtile_y(s.px, s.py));
+  }
+  static bool has(const std::vector<ItemSight>& sorted, uint32_t id) {
+    const auto it = std::lower_bound(sorted.begin(), sorted.end(), id,
+                                     [](const ItemSight& s, uint32_t v) { return s.id < v; });
+    return it != sorted.end() && it->id == id;
+  }
+  std::vector<ItemSight> last_;  // sorted by id
+};
+// What an item handed to the map comes to at the map's next draw (the automap's draw thread), by what the client says of
+// it then (Sight, as the marks' own look asks): a mark is made only where the fate look would show it - the client has
+// it on the ground, or it lay where the client does not look now. One the character carries (picked up since), or one
+// gone from a room the client is told of, gets none: the fate look would take it away, or hide it, in the same pass.
+constexpr bool mark_from_sight(Sight sight) { return sight == Sight::kOnGround || sight == Sight::kOutOfReach; }
+
 // The game's text colors for them (_profilehd.json: FontColorGoldYellow, FontColorGreen, FontColorOrange): the cross's
 // tint in legacy graphics.
 struct Tint {
@@ -343,7 +444,8 @@ bool take_dropped();  // the server thread: whether something dropped since it l
 bool take_opened();   // the server thread: whether an object was opened (it dropped) since it last asked
 
 // The UI thread (the loader's UI callback, once a frame): the plugin's icons loaded by the game's sprite loader, the
-// first time an item switch is on in HD graphics.
+// first time an item switch is on in HD graphics; and the look at the client's items on the ground near the player, a
+// few times a second (GroundLook).
 void on_ui(uint64_t now_ms);
 // The automap's draw thread: an enemy's red dot (the plugin's icon, by the game's sprite draw) centred on an automap
 // point, a named enemy's ringed in orange; false when the icons are not loaded (legacy graphics), and the caller draws
