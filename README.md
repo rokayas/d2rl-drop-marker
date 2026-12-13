@@ -79,14 +79,15 @@ a green pillar.
 
 ## What to expect
 
-- **Tested with** D2RLoader 1.3.1-beta on the Steam release of the game, version 3.4.95041. Nothing else has
-  been tried: not other loader versions, not the Battle.net release.
+- **Tested with** D2RLoader 1.4.1-beta, 1.4.0-beta and 1.3.1-beta on the Steam release of the game, version
+  3.4.95041, in single player. Not tried: other loader versions, the Battle.net release.
 - The plugin finds the game routines it needs by their byte patterns and checks them before it touches
   anything. On a build where one is not found it leaves that part off and says so in its log
   (`<game folder>\d2rloader\logs\rune-marker.log`).
 - The chat line goes through a routine inside D2RLoader's own `D2RCore.dll`. If a loader update changes that
   routine, the plugin notices and shows the line as a pop-up instead. The log says why. Since 1.6.2 it knows
-  the routine as D2RLoader 1.4.0-beta has it as well as 1.3.1-beta's.
+  the routine as D2RLoader 1.4.0-beta has it as well as 1.3.1-beta's; under 1.4.1-beta it is found in the same
+  form.
 - Overlays that take over the game's frame presentation (Steam's, Discord's, RTSS) do not stop the menu: it is
   then drawn from the game's own present routine. The log notes it once.
 - Version 1.5.0 follows 1.0.0, with nothing between. D2RLoader remembers, for each character, the versions of
